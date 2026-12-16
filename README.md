@@ -52,6 +52,16 @@ go test ./...                                   # no chain needed (fake gRPC nod
 SIGNER_TEST_NODE=127.0.0.1:9090 go test ./chain -run Devnet -v   # against a real devnet
 ```
 
+## Sending a transaction exactly once
+
+`Broadcast` picks a fresh timeout and retries, which is right for a game action. For a message that must take effect
+at most once, use `BroadcastAt` with a timeout you choose and keep:
+
+- The same key, account, message and timeout always make the same bytes, so sending again cannot make a second
+  transaction. The node refuses the copy and `BroadcastAt` returns `ErrAlreadySubmitted`.
+- The hash comes back whatever the outcome (`HashAt` gives it without sending), so the caller can look the
+  transaction up when a send timed out.
+
 ## Provenance & scope
 
 Extracted from the Block52 club signer (which Block52 authored) so the chain client can be
