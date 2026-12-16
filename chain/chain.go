@@ -8,6 +8,8 @@ package chain
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -45,16 +47,40 @@ func Build(priv *secp256k1.PrivateKey, chainID string, accountNumber uint64, msg
 	return wire.TxRaw(body, authInfo, signature)
 }
 
+// TxHash is the chain's hash of a transaction: SHA-256 of its bytes, upper-case hex.
+func TxHash(tx []byte) string {
+	sum := sha256.Sum256(tx)
+	return strings.ToUpper(hex.EncodeToString(sum[:]))
+}
+
 // Node is the part of the chain client the service needs; tests replace it.
 type Node interface {
 	// AccountNumber is the account's number on the chain. It is assigned once, when the account is first seen, and never changes.
 	AccountNumber(ctx context.Context, address string) (uint64, error)
 	// Broadcast signs msgAny as priv's account (whose number is accountNumber) and returns the transaction hash.
 	Broadcast(ctx context.Context, priv *secp256k1.PrivateKey, address string, accountNumber uint64, msgAny []byte) (string, error)
+	// BroadcastAt signs msgAny with the given timeout and sends it once. The same message, account and timeout always
+	// make the same bytes (signing is deterministic), so sending it again cannot make a second transaction: the chain
+	// refuses the copy, reported as ErrAlreadySubmitted. The hash is returned whatever the outcome, so the caller can
+	// look the transaction up when the outcome is unknown.
+	BroadcastAt(ctx context.Context, priv *secp256k1.PrivateKey, address string, accountNumber uint64, msgAny []byte, timeout time.Time) (string, error)
+	// HashAt is the hash BroadcastAt would send under, without sending anything.
+	HashAt(priv *secp256k1.PrivateKey, accountNumber uint64, msgAny []byte, timeout time.Time) string
 }
 
 // ErrNoAccount means the address has no account on the chain yet: nothing has been sent to it.
 var ErrNoAccount = errors.New("the address has no account on the chain yet (fund it first)")
+
+// ErrAlreadySubmitted means the node refused a transaction because these exact bytes were sent before: it is in the
+// mempool, or its unordered nonce (account and timeout) has been used. Whether that earlier copy executed successfully
+// is a question for the transaction's result, looked up by hash.
+var ErrAlreadySubmitted = errors.New("this transaction was already submitted")
+
+// isDuplicate reports a CheckTx refusal of a copy: CometBFT's mempool cache (cosmos-sdk ErrTxInMempoolCache, code 19)
+// or the unordered nonce already used by the same account and timeout.
+func isDuplicate(code uint32, log string) bool {
+	return code == 19 || strings.Contains(log, "has already used timeout")
+}
 
 // ErrRejected means the chain accepted the request but refused the transaction (CheckTx failed).
 type ErrRejected struct {
@@ -169,6 +195,38 @@ func (c *Client) Broadcast(ctx context.Context, priv *secp256k1.PrivateKey, _ st
 		}
 		return out.TxHash, &ErrRejected{Code: out.Code, Log: out.RawLog, TxHash: out.TxHash}
 	}
+}
+
+// BroadcastAt implements Node. Unlike Broadcast it never retries with a fresh timeout: a new timeout is a new
+// transaction, so a message that must take effect at most once (one that moves money) would take effect twice.
+func (c *Client) BroadcastAt(ctx context.Context, priv *secp256k1.PrivateKey, _ string, accountNumber uint64, msgAny []byte, timeout time.Time) (string, error) {
+	tx := Build(priv, c.chainID, accountNumber, msgAny, timeout)
+	hash := TxHash(tx)
+	conn, err := c.connect()
+	if err != nil {
+		return hash, err
+	}
+	var res []byte
+	if err := conn.Invoke(ctx, "/cosmos.tx.v1beta1.Service/BroadcastTx", wire.BroadcastTxRequest(tx), &res); err != nil {
+		return hash, fmt.Errorf("broadcast: %w", err)
+	}
+	out, err := wire.DecodeBroadcastTxResponse(res)
+	if err != nil {
+		return hash, fmt.Errorf("broadcast: %w", err)
+	}
+	switch {
+	case out.Code == 0:
+		return hash, nil
+	case isDuplicate(out.Code, out.RawLog):
+		return hash, ErrAlreadySubmitted
+	default:
+		return hash, &ErrRejected{Code: out.Code, Log: out.RawLog, TxHash: hash}
+	}
+}
+
+// HashAt implements Node.
+func (c *Client) HashAt(priv *secp256k1.PrivateKey, accountNumber uint64, msgAny []byte, timeout time.Time) string {
+	return TxHash(Build(priv, c.chainID, accountNumber, msgAny, timeout))
 }
 
 // IsRejected reports whether err is a chain refusal.

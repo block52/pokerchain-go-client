@@ -195,3 +195,78 @@ func TestBroadcastUnreachableNodeIsNotARejection(t *testing.T) {
 		t.Fatalf("want a transport error, got %v", err)
 	}
 }
+
+func TestBroadcastAtSendsTheSameBytesEveryTime(t *testing.T) {
+	node, target := startFake(t)
+	c := New(target, "pokerchain", false)
+	priv, addr := testKey()
+	msg := wire.TopUp(addr, "0xgame", 2_500_000)
+	deadline := time.Unix(1_800_000_300, 123_456_789)
+
+	hash, err := c.BroadcastAt(context.Background(), priv, addr, 42, msg, deadline)
+	if err != nil || hash != TxHash(node.lastTx) {
+		t.Fatalf("hash %q (want the transaction's own %q) %v", hash, TxHash(node.lastTx), err)
+	}
+	first := node.lastTx
+	again, _ := c.BroadcastAt(context.Background(), priv, addr, 42, msg, deadline)
+	if again != hash || string(node.lastTx) != string(first) {
+		t.Fatal("the same message and deadline must make the same transaction")
+	}
+	if other, _ := c.BroadcastAt(context.Background(), priv, addr, 42, msg, deadline.Add(time.Nanosecond)); other == hash {
+		t.Fatal("another deadline is another transaction")
+	}
+}
+
+func TestBroadcastAtReportsACopyAndNeverRetriesWithAFreshTimeout(t *testing.T) {
+	priv, addr := testKey()
+	msg := wire.TopUp(addr, "0xgame", 1)
+	for _, refusal := range []struct {
+		code uint32
+		log  string
+	}{
+		{19, "tx already in mempool"},
+		{18, "failed to add unordered nonce: sender b521x has already used timeout 1800000300123456789: invalid request"},
+	} {
+		node, target := startFake(t)
+		node.code, node.log = refusal.code, refusal.log
+		c := New(target, "pokerchain", false)
+		hash, err := c.BroadcastAt(context.Background(), priv, addr, 42, msg, time.Unix(1_800_000_300, 0))
+		if !errors.Is(err, ErrAlreadySubmitted) || hash == "" {
+			t.Fatalf("%q: %q %v", refusal.log, hash, err)
+		}
+		if node.broadcastCalls != 1 {
+			t.Fatalf("%q: broadcast %d times; a fresh timeout would be a second transaction", refusal.log, node.broadcastCalls)
+		}
+	}
+}
+
+func TestBroadcastAtRejectionAndUnreachableNodeKeepTheHash(t *testing.T) {
+	priv, addr := testKey()
+	msg := wire.TopUp(addr, "0xgame", 1)
+	deadline := time.Unix(1_800_000_300, 0)
+	want := TxHash(Build(priv, "pokerchain", 42, msg, deadline))
+
+	node, target := startFake(t)
+	node.code, node.log = 13, "insufficient fee"
+	if hash, err := New(target, "pokerchain", false).BroadcastAt(context.Background(), priv, addr, 42, msg, deadline); !IsRejected(err) || hash != want {
+		t.Fatalf("rejection: %q %v", hash, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	hash, err := New("127.0.0.1:1", "pokerchain", false).BroadcastAt(ctx, priv, addr, 42, msg, deadline)
+	if err == nil || IsRejected(err) || errors.Is(err, ErrAlreadySubmitted) || hash != want {
+		t.Fatalf("unreachable: %q %v", hash, err)
+	}
+}
+
+func TestHashAtIsTheHashBroadcastAtSends(t *testing.T) {
+	node, target := startFake(t)
+	c := New(target, "pokerchain", false)
+	priv, addr := testKey()
+	msg := wire.TopUp(addr, "0xgame", 7)
+	deadline := time.Unix(1_800_000_300, 9)
+	hash, err := c.BroadcastAt(context.Background(), priv, addr, 42, msg, deadline)
+	if err != nil || c.HashAt(priv, 42, msg, deadline) != hash || hash != TxHash(node.lastTx) {
+		t.Fatalf("%q %v", hash, err)
+	}
+}
